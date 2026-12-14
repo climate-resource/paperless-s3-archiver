@@ -2,6 +2,7 @@
 export and metrics, both of which go through the runtime seam
 """
 
+import datetime as dt
 import json
 from argparse import Namespace
 from pathlib import Path
@@ -109,6 +110,18 @@ class TestExport:
         listing = locked_bucket.list_objects_v2(Bucket=cfg.bucket, Prefix="exports/")
         head = locked_bucket.head_object(Bucket=cfg.bucket, Key=listing["Contents"][0]["Key"])
         assert head["ObjectLockMode"] == "COMPLIANCE"
+
+    def test_an_export_is_locked_for_days_not_years(self, cfg: Config, locked_bucket, fake_runtime):
+        # Every original is locked on its own; the export is only the way back
+        # to a working paperless, and a copy kept every night for years would
+        # make the bucket grow with the square of time.
+        cmd_export(cfg, Namespace())
+        listing = locked_bucket.list_objects_v2(Bucket=cfg.bucket, Prefix="exports/")
+        until = locked_bucket.head_object(Bucket=cfg.bucket, Key=listing["Contents"][0]["Key"])[
+            "ObjectLockRetainUntilDate"
+        ]
+        expected = dt.datetime.now(dt.UTC) + dt.timedelta(days=cfg.export_retain_days)
+        assert abs((until - expected).total_seconds()) < 3600
 
     def test_counts_what_it_kept_and_dropped(self, cfg: Config, locked_bucket, fake_runtime):
         cmd_export(cfg, Namespace())

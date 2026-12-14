@@ -139,7 +139,19 @@ class Config(BaseModel):
 
     object_lock_mode: str
     burn_in_retain_days: int
-    export_retain_years: int
+
+    evidence_retain_years: Annotated[int, Field(ge=1)]
+    """Years the daily inventories and the retention-extension records stay
+    locked. They are the evidence of what the archive held on a date and of why a
+    retain-until date moved, so they outlive the documents they describe."""
+
+    export_retain_days: Annotated[int, Field(ge=1)]
+    """Days each nightly export stays locked. An export is the way back to a
+    working paperless, not the record: every original is already locked on its
+    own under ``documents/`` for its class's period. Only recent exports matter
+    for a restore, and keeping every night's copy for years makes the bucket grow
+    with the square of time. Locking does not delete, so the bucket needs a
+    lifecycle rule that expires ``exports/`` after the same number of days."""
 
     correction_days: Annotated[int, Field(ge=0)] = 0
     """How long a classification must stand unchanged before the tap archives

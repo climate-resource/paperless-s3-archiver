@@ -285,7 +285,7 @@ def cmd_extend_retention(cfg: Config, args: argparse.Namespace) -> int:
                         indent=2,
                         sort_keys=True,
                     ).encode("utf-8"),
-                    retain_until=year_end(stamp.year + cfg.export_retain_years),
+                    retain_until=year_end(stamp.year + cfg.evidence_retain_years),
                     legal_hold=False,
                     content_type="application/json",
                 )

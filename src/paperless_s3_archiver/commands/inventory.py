@@ -82,7 +82,7 @@ def cmd_inventory(cfg: Config, args: argparse.Namespace) -> int:
             cfg=cfg,
             key=f"inventory/{stamp}.json",
             body=json.dumps(document, indent=2, sort_keys=True).encode("utf-8"),
-            retain_until=year_end(dt.date.today().year + cfg.export_retain_years),
+            retain_until=year_end(dt.date.today().year + cfg.evidence_retain_years),
             legal_hold=False,
             content_type="application/json",
         )

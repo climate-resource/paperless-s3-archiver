@@ -44,6 +44,18 @@ class TestRetentionTableIsPerEntity:
         with pytest.raises(ValidationError, match="correction_days"):
             Config.model_validate(config_dict(tmp_path, correction_days=-1))
 
+    def test_refuses_an_export_that_is_never_locked(self, tmp_path: Path):
+        with pytest.raises(ValidationError, match="export_retain_days"):
+            Config.model_validate(config_dict(tmp_path, export_retain_days=0))
+
+    def test_refuses_the_old_export_retention_key(self, tmp_path: Path):
+        # Silently ignoring it would leave the new, required key unset; better to
+        # say which key replaced it.
+        settings = config_dict(tmp_path)
+        settings["export_retain_years"] = settings.pop("evidence_retain_years")
+        with pytest.raises(ValidationError, match="evidence_retain_years"):
+            Config.model_validate(settings)
+
     def test_refuses_an_archived_document_year_class_with_no_period(self, tmp_path: Path):
         with pytest.raises(ValidationError, match="positive `years`"):
             Config.model_validate(
