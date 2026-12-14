@@ -15,6 +15,7 @@ from paperless_s3_archiver.commands.reconcile import cmd_reconcile
 from paperless_s3_archiver.config import Config
 from paperless_s3_archiver.retention import year_end
 from paperless_s3_archiver.s3 import put_locked
+from paperless_s3_archiver.state import State
 
 TAGS = [
     {"id": 1, "name": "class:receipts"},
@@ -170,3 +171,39 @@ class TestReconcile:
         assert cmd_reconcile(cfg, Namespace()) == 1
         text = (cfg.metrics_dir / "paperless_crs_reconcile.prom").read_text(encoding="utf-8")
         assert 'paperless_reconcile_last_run_status{entity="crs"} 0' in text
+
+
+class TestReconcileCorrectionWindow:
+    DAY = 86_400.0
+
+    @pytest.fixture
+    def paperless_api(self, cfg: Config, monkeypatch: pytest.MonkeyPatch):
+        monkeypatch.setenv("PAPERLESS_ARCHIVE_API_TOKEN", "test-token")
+        with responses.RequestsMock(assert_all_requests_are_fired=False) as mocked:
+            mocked.add(responses.GET, f"{cfg.api_base}/tags/", json=_page(TAGS))
+            mocked.add(
+                responses.GET,
+                f"{cfg.api_base}/documents/",
+                json=_page([{"id": 10, "tags": [1], "title": "Invoice"}]),
+            )
+            yield mocked
+
+    def _reconcile_held_for(self, cfg: Config, days: float) -> str:
+        windowed = cfg.model_copy(update={"correction_days": 7})
+        state = State(windowed)
+        state.set("holding", {"10": dt.datetime.now(dt.UTC).timestamp() - days * self.DAY})
+        state.save()
+        cmd_inventory(windowed, Namespace())
+        assert cmd_reconcile(windowed, Namespace()) == 0
+        return (cfg.metrics_dir / "paperless_crs_reconcile.prom").read_text(encoding="utf-8")
+
+    def test_a_held_document_is_not_a_gap(self, cfg: Config, locked_bucket, paperless_api):
+        text = self._reconcile_held_for(cfg, 3)
+        assert 'paperless_reconcile_gap_count{entity="crs"} 0.0' in text
+        assert 'paperless_reconcile_held_count{entity="crs"} 1.0' in text
+
+    def test_the_excuse_ends_a_day_after_the_window(self, cfg: Config, locked_bucket, paperless_api):
+        # Otherwise a tap that never lets go would hide a document forever.
+        text = self._reconcile_held_for(cfg, 8.1)
+        assert 'paperless_reconcile_gap_count{entity="crs"} 1.0' in text
+        assert 'paperless_reconcile_held_count{entity="crs"} 0.0' in text

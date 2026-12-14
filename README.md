@@ -102,6 +102,7 @@ fork. Point at it with `--config` or `PAPERLESS_ARCHIVE_CONFIG`.
   "region": "eu-central-003",
   "object_lock_mode": "GOVERNANCE",
   "burn_in_retain_days": 7,
+  "correction_days": 7,
   "export_retain_years": 11,
   "retention_classes": {
     "receipts": {
@@ -209,6 +210,21 @@ therefore stays in the spool and is looked at again on every run, until somebody
 files it. `paperless_ingest_pending_unclassified` and
 `paperless_ingest_oldest_pending_age_seconds` say how many wait and for how long;
 alert on the age, not on the count.
+
+### A classification stands before it is locked
+
+Under COMPLIANCE a wrong class or document date is permanent once written, so
+`correction_days` gives people time to notice and fix one. A classified
+document's job stays in the spool until its decision — the class, the `grant:`
+and `employment:` tags and the document date — has stood unchanged for that many
+days; any change restarts the window. A never-archived class waits too, so filing
+something as personnel by mistake is as fixable as the reverse.
+`paperless_ingest_holding` counts what waits.
+
+`reconcile` reads the documents the tap last reported as held and does not count
+them as gaps, for the window plus a day; past that a held document is a gap, so a
+tap that never lets go is still noticed. The default of 0 archives on the first
+run that sees exactly one class.
 
 The tap reads the original through the API rather than from the path the hook
 recorded, because paperless's filename format moves the file whenever its title

@@ -78,6 +78,10 @@ def cmd_reconcile(cfg: Config, args: argparse.Namespace) -> int:
     class that is *present* in the bucket is a leak of material that should never
     have been locked, and it cannot be taken back -- so it is the one that pages.
 
+    A document the tap last reported inside its correction window is missing
+    from the bucket on purpose, and is not a gap. That excuse lasts the window
+    plus a day, so a tap that holds a document forever still shows up here.
+
     Parameters
     ----------
     cfg
@@ -97,6 +101,10 @@ def cmd_reconcile(cfg: Config, args: argparse.Namespace) -> int:
     status = 0
     gaps: list[dict[str, Any]] = []
     leaks: list[dict[str, Any]] = []
+    held: list[int] = []
+    holding = {int(k): float(v) for k, v in state.get("holding", {}).items()}
+    excused_until = (cfg.correction_days + 1) * 86_400.0
+    now = dt.datetime.now(dt.UTC).timestamp()
 
     try:
         client = s3_client(cfg, role="reader")
@@ -112,6 +120,10 @@ def cmd_reconcile(cfg: Config, args: argparse.Namespace) -> int:
             archived_here = doc["id"] in archived_ids
 
             if class_name in keep and not archived_here:
+                held_since = holding.get(doc["id"])
+                if held_since is not None and now - held_since < excused_until:
+                    held.append(doc["id"])
+                    continue
                 gaps.append({"document_id": doc["id"], "class": class_name, "title": doc.get("title")})
             if class_name not in keep and archived_here:
                 leaks.append({"document_id": doc["id"], "class": class_name, "title": doc.get("title")})
@@ -119,7 +131,7 @@ def cmd_reconcile(cfg: Config, args: argparse.Namespace) -> int:
         if leaks:
             state.bump("worm_leak_total", len(leaks))
         state.set("reconcile_last_success", dt.datetime.now(dt.UTC).timestamp())
-        journal(cfg, {"event": "reconcile", "gaps": gaps, "leaks": leaks})
+        journal(cfg, {"event": "reconcile", "gaps": gaps, "leaks": leaks, "held": held})
     except (ClientError, requests.RequestException, OSError, NoInventory) as exc:
         LOG.error("reconcile failed: %s", exc)
         journal(cfg, {"event": "reconcile_failed", "error": str(exc)})
@@ -147,6 +159,12 @@ def cmd_reconcile(cfg: Config, args: argparse.Namespace) -> int:
                 help_text="Documents in an archived class that are missing from the bucket",
                 metric_type="gauge",
                 value=float(len(gaps)),
+            ),
+            Metric(
+                name="paperless_reconcile_held_count",
+                help_text="Archived-class documents not yet in the bucket because of the correction window",
+                metric_type="gauge",
+                value=float(len(held)),
             ),
             Metric(
                 name="paperless_worm_hr_leak_total",

@@ -13,6 +13,7 @@ import responses
 from paperless_s3_archiver.commands.tap import cmd_tap
 from paperless_s3_archiver.config import Config
 from paperless_s3_archiver.retention import year_end
+from paperless_s3_archiver.state import State
 
 TAGS = [
     {"id": 1, "name": "class:receipts"},
@@ -386,3 +387,114 @@ class TestPermissions:
         _spool(cfg, doc_id, filename)
         cmd_tap(cfg, Namespace())
         assert {c.request.method for c in paperless_api.calls} == {"GET"}
+
+
+class TestCorrectionWindow:
+    """A classification stands for `correction_days` before anything is locked."""
+
+    DAY = 86_400.0
+
+    @pytest.fixture
+    def windowed(self, cfg: Config) -> Config:
+        return cfg.model_copy(update={"correction_days": 7})
+
+    def _age(self, cfg: Config, doc_id: int, days: float) -> None:
+        """Pretend the tap made its decision `days` ago."""
+        job = _job(cfg, doc_id)
+        job["decided_at"] -= days * self.DAY
+        (cfg.spool_dir / f"{doc_id}.json").write_text(json.dumps(job), encoding="utf-8")
+
+    def test_a_fresh_classification_waits(self, windowed: Config, locked_bucket, paperless_api):
+        _spool(windowed, 10, "invoice.pdf")
+        assert cmd_tap(windowed, Namespace()) == 0
+        assert _keys(locked_bucket, windowed) == set()
+        job = _job(windowed, 10)
+        assert job["decision"] == {"class": "receipts", "tags": ["class:receipts"], "created": "2026-03-04"}
+        assert 'paperless_ingest_holding{entity="crs"} 1.0' in _ingest_metrics(windowed)
+        # Waiting out the window is not waiting for a class.
+        assert 'paperless_ingest_pending_unclassified{entity="crs"} 0.0' in _ingest_metrics(windowed)
+        assert [e["event"] for e in _events(windowed)] == ["holding"]
+
+    def test_still_waits_just_before_the_window_ends(self, windowed: Config, locked_bucket, paperless_api):
+        _spool(windowed, 10, "invoice.pdf")
+        cmd_tap(windowed, Namespace())
+        self._age(windowed, 10, 6.9)
+        cmd_tap(windowed, Namespace())
+        assert _keys(locked_bucket, windowed) == set()
+        assert [e["event"] for e in _events(windowed)] == ["holding"]
+
+    def test_is_archived_once_the_window_has_passed(self, windowed: Config, locked_bucket, paperless_api):
+        _spool(windowed, 10, "invoice.pdf")
+        cmd_tap(windowed, Namespace())
+        self._age(windowed, 10, 7.01)
+        assert cmd_tap(windowed, Namespace()) == 0
+        assert len(_keys(locked_bucket, windowed)) == 2  # the original and its sidecar
+        assert not (windowed.spool_dir / "10.json").exists()
+        assert 'paperless_ingest_holding{entity="crs"} 0.0' in _ingest_metrics(windowed)
+
+    def test_a_corrected_class_gets_the_whole_window_again(
+        self, windowed: Config, locked_bucket, paperless_api
+    ):
+        _spool(windowed, 10, "invoice.pdf")
+        cmd_tap(windowed, Namespace())
+        self._age(windowed, 10, 5)
+        paperless_api.replace(
+            responses.GET,
+            f"{windowed.api_base}/documents/10/",
+            json={"id": 10, "title": "Invoice 1", "tags": [5], "created": "2026-03-04"},
+        )
+        cmd_tap(windowed, Namespace())
+        self._age(windowed, 10, 3)  # eight days since the first decision, three since the second
+        cmd_tap(windowed, Namespace())
+        assert _keys(locked_bucket, windowed) == set()
+        assert _job(windowed, 10)["decision"]["class"] == "books"
+        assert [e["event"] for e in _events(windowed)] == ["holding", "holding"]
+
+    def test_a_corrected_date_restarts_it_too(self, windowed: Config, locked_bucket, paperless_api):
+        # The date decides the year the lock ends, so it is part of the decision.
+        _spool(windowed, 10, "invoice.pdf")
+        cmd_tap(windowed, Namespace())
+        self._age(windowed, 10, 8)
+        paperless_api.replace(
+            responses.GET,
+            f"{windowed.api_base}/documents/10/",
+            json={"id": 10, "title": "Invoice 1", "tags": [1], "created": "2025-12-30"},
+        )
+        cmd_tap(windowed, Namespace())
+        assert _keys(locked_bucket, windowed) == set()
+
+    def test_taking_the_class_away_restarts_it(self, windowed: Config, locked_bucket, paperless_api):
+        _spool(windowed, 10, "invoice.pdf")
+        cmd_tap(windowed, Namespace())
+        self._age(windowed, 10, 8)
+        for tags in ([], [1]):
+            paperless_api.replace(
+                responses.GET,
+                f"{windowed.api_base}/documents/10/",
+                json={"id": 10, "title": "Invoice 1", "tags": tags, "created": "2026-03-04"},
+            )
+            cmd_tap(windowed, Namespace())
+        assert _keys(locked_bucket, windowed) == set()
+        assert "decided_at" in _job(windowed, 10)
+
+    def test_a_never_archived_class_waits_as_well(self, windowed: Config, locked_bucket, paperless_api):
+        # Filing something as personnel by mistake must be as fixable as the
+        # other way round: indexing it drops the job.
+        _spool(windowed, 11, "note.pdf")
+        cmd_tap(windowed, Namespace())
+        assert (windowed.spool_dir / "11.json").exists()
+        self._age(windowed, 11, 8)
+        cmd_tap(windowed, Namespace())
+        assert not (windowed.spool_dir / "11.json").exists()
+        assert 'paperless_ingest_indexed_not_archived_total{entity="crs"} 1.0' in _ingest_metrics(windowed)
+
+    def test_tells_reconcile_what_it_holds(self, windowed: Config, locked_bucket, paperless_api):
+        _spool(windowed, 10, "invoice.pdf")
+        _spool(windowed, 12, "report.pdf")
+        cmd_tap(windowed, Namespace())
+        held = State(windowed).get("holding")
+        assert held == {"10": _job(windowed, 10)["decided_at"], "12": _job(windowed, 12)["decided_at"]}
+
+        self._age(windowed, 10, 8)
+        cmd_tap(windowed, Namespace())
+        assert set(State(windowed).get("holding")) == {"12"}
