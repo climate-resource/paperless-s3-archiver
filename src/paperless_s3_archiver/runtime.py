@@ -13,6 +13,7 @@ jobs be tested without a container runtime present.
 """
 
 import datetime as dt
+import json
 import logging
 import shutil
 import subprocess
@@ -28,6 +29,57 @@ LOG = logging.getLogger("paperless-archive")
 #: seconds. Bounded anyway, so a wedged instance fails the nightly job rather
 #: than holding it open until the next one starts.
 EXPORT_TIMEOUT_SECONDS = 3 * 60 * 60
+
+BREAKGLASS_HANDOFF = "breakglass_last_login.json"
+"""The file an external runtime's helper writes, and the shape the docker runtime prints."""
+
+HANDOFF_MAX_AGE = dt.timedelta(minutes=15)
+"""How old the break-glass handoff may be. It is written seconds before it is read."""
+
+BREAKGLASS_QUERY = """
+import json, time
+from django.contrib.auth import get_user_model
+user = get_user_model().objects.filter(username={username}).first()
+if user is None:
+    raise SystemExit("no user named " + {username})
+print(json.dumps({{
+    "username": user.username,
+    "last_login": user.last_login.timestamp() if user.last_login else None,
+    "written_at": time.time(),
+}}))
+"""
+"""
+Run by paperless's `manage.py shell`, because the API does not serialise
+`last_login`: the user list paperless serves has no field for it.
+"""
+
+
+def parse_breakglass(text: str, username: str) -> float:
+    """
+    Read a break-glass answer and check it is about the right account
+
+    Parameters
+    ----------
+    text
+        The JSON object `BREAKGLASS_QUERY` prints.
+    username
+        The account that was asked about.
+
+    Returns
+    -------
+    :
+        The last login as a Unix time, or 0.0 if the account never logged in.
+
+    Raises
+    ------
+    ValueError
+        If the answer is malformed or about another account.
+    """
+    answer = json.loads(text)
+    if not isinstance(answer, dict) or answer.get("username") != username:
+        raise ValueError(f"the break-glass answer is not about '{username}': {text!r}")
+    last_login = answer.get("last_login")
+    return float(last_login) if last_login is not None else 0.0
 
 
 @runtime_checkable
@@ -54,6 +106,23 @@ class Runtime(Protocol):
         -------
         :
             True while the archive is reachable from the internet.
+        """
+        ...
+
+    def breakglass_last_login(self, username: str) -> float:
+        """
+        When the break-glass account last logged in
+
+        Parameters
+        ----------
+        username
+            The break-glass account's username.
+
+        Returns
+        -------
+        :
+            A Unix time, or 0.0 if it never has. Raises rather than guess, because
+            a made-up 0 would hide exactly the login this exists to catch.
         """
         ...
 
@@ -135,6 +204,49 @@ class DockerRuntime:
             return False
         return proc.stdout.strip() == "true"
 
+    def breakglass_last_login(self, username: str) -> float:
+        """
+        Ask paperless's database through `manage.py shell` in the webserver container
+
+        Parameters
+        ----------
+        username
+            The break-glass account's username.
+
+        Returns
+        -------
+        :
+            A Unix time, or 0.0 if the account never logged in.
+
+        Raises
+        ------
+        subprocess.CalledProcessError
+            If the query fails, including when there is no such account.
+        ValueError
+            If the answer is malformed or about another account.
+        """
+        proc = subprocess.run(  # noqa: S603
+            [
+                self._docker(),
+                "compose",
+                "--project-directory",
+                str(self.compose_dir),
+                "exec",
+                "-T",
+                "webserver",
+                "python3",
+                "manage.py",
+                "shell",
+                "-c",
+                BREAKGLASS_QUERY.format(username=json.dumps(username)),
+            ],
+            capture_output=True,
+            text=True,
+            check=True,
+            timeout=120,
+        )
+        return parse_breakglass(proc.stdout.strip().splitlines()[-1], username)
+
     @staticmethod
     def _docker() -> str:
         """
@@ -166,6 +278,14 @@ class StaleExport(Exception):
     """
 
 
+class StaleHandoff(Exception):
+    """
+    A fact the external runtime was promised is missing or old
+
+    Raised instead of reporting a default, for the same reason as `StaleExport`.
+    """
+
+
 class ExternalRuntime:
     """
     paperless run by something else, which also runs the exporter
@@ -175,11 +295,15 @@ class ExternalRuntime:
     management command would need exec rights on it. Instead the export Job
     runs `document_exporter` in an init container from the paperless image,
     writing to the same volume, and this runtime only checks that it did.
+    The status Job does the same for the break-glass login, which only the
+    database holds: an init container writes `BREAKGLASS_HANDOFF` into
+    `handoff_dir`.
     """
 
-    def __init__(self, *, export_dir: Path, max_age_hours: int) -> None:
+    def __init__(self, *, export_dir: Path, max_age_hours: int, handoff_dir: Path | None = None) -> None:
         self.export_dir = export_dir
         self.max_age = dt.timedelta(hours=max_age_hours)
+        self.handoff_dir = handoff_dir
 
     def run_document_exporter(self, destination: str) -> None:
         """
@@ -219,14 +343,47 @@ class ExternalRuntime:
         """
         return False
 
+    def breakglass_last_login(self, username: str) -> float:
+        """
+        Read what the status Job's init container wrote
 
-def get_runtime(
+        Parameters
+        ----------
+        username
+            The break-glass account's username.
+
+        Returns
+        -------
+        :
+            A Unix time, or 0.0 if the account never logged in.
+
+        Raises
+        ------
+        StaleHandoff
+            When the file is missing or older than `HANDOFF_MAX_AGE`.
+        ValueError
+            If the answer is malformed or about another account.
+        """
+        if self.handoff_dir is None:
+            raise StaleHandoff("the external runtime has no handoff directory")
+        path = self.handoff_dir / BREAKGLASS_HANDOFF
+        if not path.is_file():
+            raise StaleHandoff(f"{path} does not exist, so nothing asked paperless's database")
+        written = dt.datetime.fromtimestamp(path.stat().st_mtime, tz=dt.UTC)
+        age = dt.datetime.now(dt.UTC) - written
+        if age > HANDOFF_MAX_AGE:
+            raise StaleHandoff(f"{path} was written {age} ago, more than {HANDOFF_MAX_AGE}")
+        return parse_breakglass(path.read_text(encoding="utf-8"), username)
+
+
+def get_runtime(  # noqa: PLR0913 -- one per thing a runtime may need from the config
     *,
     name: str,
     entity: str,
     compose_dir: Path | None,
     export_dir: Path | None = None,
     export_max_age_hours: int = 6,
+    handoff_dir: Path | None = None,
 ) -> Runtime:
     """
     Build the runtime named in the config
@@ -244,6 +401,8 @@ def get_runtime(
         external runtime.
     export_max_age_hours
         How old the external runtime's export may be.
+    handoff_dir
+        Where the external runtime's helpers leave what only the database holds.
 
     Returns
     -------
@@ -262,7 +421,9 @@ def get_runtime(
     if name == "external":
         if export_dir is None:
             raise ValueError("the external runtime needs the export directory")
-        return ExternalRuntime(export_dir=export_dir, max_age_hours=export_max_age_hours)
+        return ExternalRuntime(
+            export_dir=export_dir, max_age_hours=export_max_age_hours, handoff_dir=handoff_dir
+        )
     raise ValueError(f"unknown runtime '{name}'")
 
 
@@ -286,4 +447,5 @@ def runtime_for(cfg: "Config") -> Runtime:
         compose_dir=cfg.compose_dir,
         export_dir=cfg.export_dir,
         export_max_age_hours=cfg.export_max_age_hours,
+        handoff_dir=cfg.handoff_dir,
     )

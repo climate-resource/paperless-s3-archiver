@@ -123,4 +123,43 @@ class TestState:
         state = State(cfg)
         state.set("x", 1)
         state.save()
-        assert [p.name for p in cfg.state_dir.iterdir()] == ["state.json"]
+        assert sorted(p.name for p in cfg.state_dir.iterdir()) == ["state.json", "state.lock"]
+
+    def test_an_overlapping_job_does_not_roll_back_anothers_update(self, cfg: Config):
+        # The export loads at 01:30, a tap loads and saves while it runs, and
+        # the export saves last. The tap's newer value has to survive.
+        export = State(cfg)
+        tap = State(cfg)
+        tap.set("last_success", 200.0)
+        tap.save()
+        export.set("export_last_success", 100.0)
+        export.save()
+        merged = State(cfg)
+        assert merged.get("last_success") == 200.0
+        assert merged.get("export_last_success") == 100.0
+
+    def test_overlapping_jobs_both_count(self, cfg: Config):
+        seeded = State(cfg)
+        seeded.bump("archived_total", 5)
+        seeded.save()
+        first, second = State(cfg), State(cfg)
+        first.bump("archived_total", 2)
+        second.bump("archived_total", 3)
+        first.save()
+        second.save()
+        assert State(cfg).get("archived_total") == 10
+
+    def test_a_later_save_sends_only_what_changed_since(self, cfg: Config):
+        state = State(cfg)
+        state.bump("archived_total", 2)
+        state.save()
+        state.save()
+        assert State(cfg).get("archived_total") == 2
+
+    def test_reads_what_others_saved_after_its_own_save(self, cfg: Config):
+        mine, theirs = State(cfg), State(cfg)
+        theirs.set("reconcile_last_success", 50.0)
+        theirs.save()
+        mine.bump("archived_total")
+        mine.save()
+        assert mine.get("reconcile_last_success") == 50.0

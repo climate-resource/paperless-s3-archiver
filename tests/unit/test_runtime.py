@@ -2,6 +2,7 @@
 The seam between the archive logic and the deployment
 """
 
+import json
 import os
 import subprocess
 import time
@@ -11,10 +12,12 @@ import pytest
 
 from paperless_s3_archiver.config import Config
 from paperless_s3_archiver.runtime import (
+    BREAKGLASS_HANDOFF,
     DockerRuntime,
     ExternalRuntime,
     Runtime,
     StaleExport,
+    StaleHandoff,
     get_runtime,
     runtime_for,
 )
@@ -33,14 +36,17 @@ class FakeRuntime:
     def tunnel_running(self) -> bool:
         return self.tunnel_up
 
+    def breakglass_last_login(self, username: str) -> float:
+        return 0.0
+
 
 class TestProtocol:
     def test_the_docker_runtime_satisfies_it(self):
         assert isinstance(DockerRuntime(entity="crs", compose_dir=Path("/opt")), Runtime)
 
-    def test_a_deployment_only_has_to_provide_two_methods(self):
-        # The whole point of the seam: a Kubernetes implementation is these two
-        # methods, not a rewrite of the archive logic.
+    def test_a_deployment_only_has_to_provide_three_methods(self):
+        # The whole point of the seam: a Kubernetes implementation is these
+        # three methods, not a rewrite of the archive logic.
         assert isinstance(FakeRuntime(), Runtime)
 
 
@@ -172,3 +178,70 @@ class TestExternalRuntime:
 
     def test_has_no_tunnel(self, tmp_path: Path):
         assert ExternalRuntime(export_dir=tmp_path, max_age_hours=6).tunnel_running() is False
+
+
+def _handoff(directory: Path, *, username: str = "breakglass", last_login: float | None = 1.8e9) -> Path:
+    directory.mkdir(parents=True, exist_ok=True)
+    path = directory / BREAKGLASS_HANDOFF
+    path.write_text(
+        json.dumps({"username": username, "last_login": last_login, "written_at": time.time()}),
+        encoding="utf-8",
+    )
+    return path
+
+
+class TestBreakglassFromTheHandoff:
+    def _runtime(self, tmp_path: Path) -> ExternalRuntime:
+        return ExternalRuntime(
+            export_dir=tmp_path / "export", max_age_hours=6, handoff_dir=tmp_path / "handoff"
+        )
+
+    def test_reads_the_login_the_init_container_wrote(self, tmp_path: Path):
+        _handoff(tmp_path / "handoff")
+        assert self._runtime(tmp_path).breakglass_last_login("breakglass") == 1.8e9
+
+    def test_never_logged_in_is_zero(self, tmp_path: Path):
+        _handoff(tmp_path / "handoff", last_login=None)
+        assert self._runtime(tmp_path).breakglass_last_login("breakglass") == 0.0
+
+    def test_refuses_when_nothing_asked_the_database(self, tmp_path: Path):
+        # A default of 0 would hide exactly the login this exists to catch.
+        with pytest.raises(StaleHandoff, match="does not exist"):
+            self._runtime(tmp_path).breakglass_last_login("breakglass")
+
+    def test_refuses_an_old_answer(self, tmp_path: Path):
+        path = _handoff(tmp_path / "handoff")
+        old = time.time() - 3600
+        os.utime(path, (old, old))
+        with pytest.raises(StaleHandoff, match="written"):
+            self._runtime(tmp_path).breakglass_last_login("breakglass")
+
+    def test_refuses_an_answer_about_another_account(self, tmp_path: Path):
+        _handoff(tmp_path / "handoff", username="admin")
+        with pytest.raises(ValueError, match="not about 'breakglass'"):
+            self._runtime(tmp_path).breakglass_last_login("breakglass")
+
+    def test_the_config_names_the_handoff_directory(self, cfg: Config):
+        cfg = cfg.model_copy(update={"runtime": "external"})
+        runtime = runtime_for(cfg)
+        assert isinstance(runtime, ExternalRuntime)
+        assert runtime.handoff_dir == cfg.data_dir / "handoff"
+
+
+class TestBreakglassFromDocker:
+    def test_asks_the_database_in_the_webserver_container(self, monkeypatch: pytest.MonkeyPatch):
+        calls: list[list[str]] = []
+
+        def fake_run(cmd, **kwargs):
+            calls.append(cmd)
+            out = json.dumps({"username": "breakglass", "last_login": 1.8e9, "written_at": 0})
+            return subprocess.CompletedProcess(cmd, 0, stdout=f"some banner\n{out}\n", stderr="")
+
+        monkeypatch.setattr(subprocess, "run", fake_run)
+        monkeypatch.setattr("shutil.which", lambda _name: "/usr/bin/docker")
+        runtime = DockerRuntime(entity="crs", compose_dir=Path("/opt/paperless/crs"))
+        assert runtime.breakglass_last_login("breakglass") == 1.8e9
+        cmd = calls[0]
+        assert cmd[cmd.index("exec") + 2] == "webserver"
+        assert cmd[-3:-1] == ["shell", "-c"]
+        assert '"breakglass"' in cmd[-1]
