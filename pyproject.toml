@@ -1,6 +1,6 @@
 [project]
 name = "paperless-s3-archiver"
-version = "0.3.1.dev1"
+version = "0.4.0"
 description = "Write paperless-ngx documents to a WORM object store under Object Lock, with statutory retention periods computed per document"
 readme = "README.md"
 requires-python = ">=3.13"

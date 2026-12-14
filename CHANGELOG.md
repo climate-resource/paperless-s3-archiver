@@ -1,3 +1,14 @@
+## paperless-s3-archiver v0.4.0 (2026-12-14)
+
+### Breaking Changes
+
+- `export_retain_years` is split in two. Nightly exports are locked for `export_retain_days` from upload, rather than for years, and need a bucket lifecycle rule on `exports/` to be deleted afterwards. Inventories and retention-extension records keep a years-long lock, now `evidence_retain_years`. Both keys are required. ([#6](https://github.com/climate-resource/paperless-s3-archiver/pull/6))
+
+### Features
+
+- `correction_days` holds a classified document in the spool until its class, grant and employment tags and date have stood unchanged that long, so a wrong classification can still be fixed before it is locked. `reconcile` does not count a held document as a gap until a day after its window. ([#5](https://github.com/climate-resource/paperless-s3-archiver/pull/5))
+
+
 ## paperless-s3-archiver v0.3.0 (2026-12-14)
 
 ### Breaking Changes
