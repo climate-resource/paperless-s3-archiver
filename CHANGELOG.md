@@ -1,3 +1,14 @@
+## paperless-s3-archiver v0.3.0 (2026-12-14)
+
+### Breaking Changes
+
+- The break-glass login is read from paperless's database through the runtime, because the API does not serialise `last_login` and the old metric was always 0. An `external` runtime reads it from `handoff/breakglass_last_login.json`; when it cannot be established the series is left out and `metrics` exits 1. ([#4](https://github.com/climate-resource/paperless-s3-archiver/pull/4))
+
+### Bug Fixes
+
+- Jobs that overlap no longer roll back each other's `state.json`: each save merges its own changes under a lock, through a temporary file of its own. ([#4](https://github.com/climate-resource/paperless-s3-archiver/pull/4))
+
+
 ## paperless-s3-archiver v0.2.1 (2026-12-14)
 
 ### Bug Fixes
