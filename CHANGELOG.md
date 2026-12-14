@@ -1,3 +1,10 @@
+## paperless-s3-archiver v0.2.1 (2026-12-14)
+
+### Bug Fixes
+
+- Releasing publishes again: the bump workflow now starts the release workflow for its tag, since a tag pushed with the workflow token starts nothing, and the release workflow can be run by hand for a missed tag. ([#3](https://github.com/climate-resource/paperless-s3-archiver/pull/3))
+
+
 ## paperless-s3-archiver v0.2.0 (2026-12-14)
 
 ### Breaking Changes
