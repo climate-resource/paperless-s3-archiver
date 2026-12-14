@@ -11,7 +11,7 @@ import requests
 from paperless_s3_archiver.config import Config
 from paperless_s3_archiver.observability import Metric, write_metrics
 from paperless_s3_archiver.paperless import MissingToken, PaperlessAPI
-from paperless_s3_archiver.runtime import get_runtime
+from paperless_s3_archiver.runtime import runtime_for
 
 LOG = logging.getLogger("paperless-archive")
 
@@ -41,7 +41,7 @@ def cmd_metrics(cfg: Config, args: argparse.Namespace) -> int:
     remaining = 0.0
     if cfg.public_enabled:
         try:
-            runtime = get_runtime(name=cfg.runtime, entity=cfg.entity, compose_dir=cfg.compose_dir)
+            runtime = runtime_for(cfg)
             exposure_active = 1.0 if runtime.tunnel_running() else 0.0
         except (ValueError, OSError) as exc:
             LOG.error("could not establish whether the tunnel is up: %s", exc)

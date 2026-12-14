@@ -24,6 +24,7 @@ from paperless_s3_archiver.commands.extend_retention import RefusedExtension, cm
 from paperless_s3_archiver.commands.inventory import cmd_inventory
 from paperless_s3_archiver.commands.metrics import cmd_metrics
 from paperless_s3_archiver.commands.reconcile import cmd_reconcile
+from paperless_s3_archiver.commands.serve_metrics import cmd_serve_metrics
 from paperless_s3_archiver.commands.tap import cmd_tap
 from paperless_s3_archiver.commands.validate import cmd_validate
 from paperless_s3_archiver.config import Config, load_config
@@ -43,6 +44,7 @@ COMMANDS: dict[str, Command] = {
     "reconcile": cmd_reconcile,
     "extend-retention": cmd_extend_retention,
     "metrics": cmd_metrics,
+    "serve-metrics": cmd_serve_metrics,
     "validate": cmd_validate,
 }
 
@@ -88,7 +90,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--runtime",
         default=None,
-        choices=["docker"],
+        choices=["docker", "external"],
         help="How to reach the paperless deployment. Defaults to what the config says",
     )
     parser.add_argument(
@@ -99,11 +101,24 @@ def build_parser() -> argparse.ArgumentParser:
     )
     sub = parser.add_subparsers(dest="command", required=True)
 
-    sub.add_parser("tap", help="Archive every document waiting in the spool")
+    tap = sub.add_parser("tap", help="Archive every document waiting in the spool")
+    tap.add_argument(
+        "--forget",
+        type=int,
+        default=None,
+        metavar="DOCUMENT_ID",
+        help="Drop this document's spool jobs instead of running the tap, for a document "
+        "withdrawn before it was classified. Journalled",
+    )
+    tap.add_argument("--reason", default="", help="Why. Required with --forget")
     sub.add_parser("export", help="Export, filter and upload the nightly snapshot")
     sub.add_parser("inventory", help="Write a dated inventory of the bucket into the bucket")
     sub.add_parser("reconcile", help="Compare paperless against the bucket, both directions")
     sub.add_parser("metrics", help="Exposure, break-glass logins and liveness")
+
+    serve = sub.add_parser("serve-metrics", help="Serve the jobs' metrics files on an HTTP scrape endpoint")
+    serve.add_argument("--bind", default="0.0.0.0", help="Address to listen on")  # noqa: S104
+    serve.add_argument("--port", type=int, default=9101, help="Port to listen on")
 
     auditor = sub.add_parser("auditor-export", help="Build a Z3 handover for one engagement")
     auditor.add_argument("target", help="Directory to build the handover in")

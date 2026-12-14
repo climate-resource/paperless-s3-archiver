@@ -235,7 +235,15 @@ def retention_for(
         if slug is None:
             raise Undecidable(f"class {class_name} needs an {cfg.employment_tag_prefix}<person> tag")
         employment = cfg.employments.get(slug)
-        end_year = employment.end_year if employment is not None else None
+        if employment is None:
+            # Refused, as an unregistered grant slug is. Treating an unknown
+            # person as "still employed" would turn a typo into a legal hold
+            # nobody intended, on an object nobody then thinks to release.
+            raise Undecidable(
+                f"employment '{slug}' is not in the entity config. Register it, with "
+                "end_year unset while the employment continues, before filing documents under it."
+            )
+        end_year = employment.end_year
         if end_year is None:
             # Employment continues, so the clock has not started. A contract
             # signed in 2027 for an employment ending in 2045 must not unlock in

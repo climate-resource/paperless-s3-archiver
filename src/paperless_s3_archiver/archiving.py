@@ -1,15 +1,14 @@
 """
 Archiving one consumed document
 
-This is the authoritative path into the archive: a document becomes immutable
-here, before anyone has had the chance to edit or delete it.
+This is the authoritative path into the archive. A document becomes immutable
+here once it carries exactly one retention class. Until then it waits.
 """
 
 import datetime as dt
 import hashlib
 import json
 from dataclasses import dataclass
-from pathlib import Path
 from typing import Any
 
 from paperless_s3_archiver.config import Config
@@ -18,65 +17,25 @@ from paperless_s3_archiver.paperless import PaperlessAPI
 from paperless_s3_archiver.retention import (
     AMBIGUOUS,
     UNCLASSIFIED,
-    Undecidable,
     resolve_class,
     retention_for,
 )
 from paperless_s3_archiver.s3 import put_locked
 from paperless_s3_archiver.state import State
 
-#: Read in chunks so a large scan does not have to fit in memory twice.
-HASH_CHUNK_BYTES = 1024 * 1024
+#: What :func:`archive_document` reports for a document that has no single class
+#: yet. Not a refusal: the job stays in the spool and is retried every run until
+#: somebody classifies the document or it is deliberately forgotten.
+PENDING = "pending"
 
 
-def sha256_of(path: Path) -> str:
+class ChecksumMismatch(Exception):
     """
-    The SHA-256 of a file
+    The bytes the API served are not the ones paperless recorded at consumption
 
-    Parameters
-    ----------
-    path
-        The file to hash.
-
-    Returns
-    -------
-    :
-        The hex digest.
+    Raised before anything is written. Locking a corrupted original for a decade
+    is the one outcome worse than not archiving it yet.
     """
-    digest = hashlib.sha256()
-    with path.open("rb") as fh:
-        for chunk in iter(lambda: fh.read(HASH_CHUNK_BYTES), b""):
-            digest.update(chunk)
-    return digest.hexdigest()
-
-
-def host_path(cfg: Config, container_path: str) -> Path:
-    """
-    Translate a path the application reported into the path the job can read
-
-    Parameters
-    ----------
-    cfg
-        The entity's config, which names both views of the data directory.
-    container_path
-        The path as paperless reported it.
-
-    Returns
-    -------
-    :
-        The same file, as this process sees it.
-
-    Raises
-    ------
-    Undecidable
-        When the path is outside both known roots. Refusing beats reading
-        whatever happens to be at a guessed location.
-    """
-    if container_path.startswith(cfg.container_media_root):
-        return cfg.media_dir / container_path[len(cfg.container_media_root) :].lstrip("/")
-    if container_path.startswith(cfg.container_export_root):
-        return cfg.export_dir / container_path[len(cfg.container_export_root) :].lstrip("/")
-    raise Undecidable(f"cannot map container path {container_path} onto the host")
 
 
 @dataclass(frozen=True)
@@ -123,7 +82,7 @@ class TapContext:
 
 def archive_document(cfg: Config, *, state: State, ctx: TapContext, job: dict[str, Any]) -> str:
     """
-    Archive one consumed document
+    Archive one consumed document, or report that it is still waiting
 
     Parameters
     ----------
@@ -134,24 +93,30 @@ def archive_document(cfg: Config, *, state: State, ctx: TapContext, job: dict[st
     ctx
         What the run established once: the S3 client, the API, and the lookups.
     job
-        The spool job the post-consume hook wrote.
+        The spool job the post-consume hook wrote. A document seen unclassified
+        for the first time gains a ``pending_since`` key here, which the caller
+        writes back to the spool.
 
     Returns
     -------
     :
-        The outcome: ``archived``, ``rejected`` or ``indexed``.
+        The outcome: ``archived``, ``indexed`` or :data:`PENDING`.
 
     Raises
     ------
     Undecidable
         When the document's class needs a date we do not have. The job file
         stays in the spool so the document is never quietly dropped.
+    DocumentNotFound
+        When the API does not show the document. The job stays too.
+    ChecksumMismatch
+        When the original the API served is not the one paperless recorded.
     """
     doc_id = int(job["document_id"])
     # The API, not the hook's environment, is the authority on what the document
-    # is: a workflow or a human may have retagged it between consumption and now,
-    # and the class decides a date we cannot revise afterwards.
-    doc = ctx.api.get(f"/documents/{doc_id}/")
+    # is: a human classifies it after consumption, and the class decides a date
+    # we cannot revise afterwards.
+    doc = ctx.api.document(doc_id)
 
     tag_names = [ctx.tag_names_by_id.get(pk, "") for pk in doc.get("tags", [])]
     class_name = resolve_class(cfg, tag_names)
@@ -160,20 +125,26 @@ def archive_document(cfg: Config, *, state: State, ctx: TapContext, job: dict[st
     doc_year = int(created[:4]) if created[:4].isdigit() else dt.date.today().year
 
     if class_name in (UNCLASSIFIED, AMBIGUOUS):
-        # Left in paperless for a human. Refusing is the control: it is what
-        # keeps Entgeltunterlagen out, since no class here accepts them.
-        state.bump("rejected_total")
-        journal(
-            cfg,
-            {
-                "event": "reject",
-                "document_id": doc_id,
-                "reason": class_name,
-                "tags": tag_names,
-                "title": doc.get("title"),
-            },
-        )
-        return "rejected"
+        # Nobody has decided what this document is yet, which is the normal
+        # state of a fresh upload. It waits in the spool rather than being
+        # dropped: a document is classified after it is consumed, and dropping
+        # it here would leave every document that was uploaded first and filed
+        # second out of the archive. Refusing to *archive* it is still the
+        # control that keeps Entgeltunterlagen out, since no class accepts them.
+        if "pending_since" not in job:
+            job["pending_since"] = dt.datetime.now(dt.UTC).timestamp()
+            state.bump("rejected_total")
+            journal(
+                cfg,
+                {
+                    "event": "pending",
+                    "document_id": doc_id,
+                    "reason": class_name,
+                    "tags": tag_names,
+                    "title": doc.get("title"),
+                },
+            )
+        return PENDING
 
     spec = cfg.retention_classes[class_name]
 
@@ -199,8 +170,18 @@ def archive_document(cfg: Config, *, state: State, ctx: TapContext, job: dict[st
         cfg, class_name=class_name, doc_year=doc_year, tag_names=tag_names
     )
 
-    source = host_path(cfg, job["document_source_path"])
-    payload = source.read_bytes()
+    metadata = ctx.api.get(f"/documents/{doc_id}/metadata/")
+    payload = ctx.api.original(doc_id)
+    recorded = metadata.get("original_checksum") or ""
+    # MD5 because it is what paperless records at consumption. It is a check
+    # that the bytes survived the trip, not the archive's own integrity claim,
+    # which is the SHA-256 below.
+    served = hashlib.md5(payload, usedforsecurity=False).hexdigest()
+    if recorded and served != recorded:
+        raise ChecksumMismatch(
+            f"document {doc_id}: the API served an original with MD5 {served}, "
+            f"but paperless recorded {recorded} at consumption"
+        )
     checksum = hashlib.sha256(payload).hexdigest()
     key = f"documents/{doc_year:04d}/{checksum}"
 
@@ -215,7 +196,7 @@ def archive_document(cfg: Config, *, state: State, ctx: TapContext, job: dict[st
         "retention_basis": spec.basis,
         "created": doc.get("created"),
         "added": doc.get("added"),
-        "original_filename": job.get("document_original_filename"),
+        "original_filename": metadata.get("original_filename") or job.get("document_original_filename"),
         "sha256": checksum,
         "size_bytes": len(payload),
         "object_key": key,

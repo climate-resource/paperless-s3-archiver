@@ -68,7 +68,7 @@ def _write_export(root: Path) -> None:
 @pytest.fixture
 def fake_runtime(cfg: Config, monkeypatch: pytest.MonkeyPatch) -> FakeRuntime:
     runtime = FakeRuntime(cfg)
-    monkeypatch.setattr("paperless_s3_archiver.commands.export.get_runtime", lambda **_kwargs: runtime)
+    monkeypatch.setattr("paperless_s3_archiver.commands.export.runtime_for", lambda _cfg: runtime)
     return runtime
 
 
@@ -109,7 +109,7 @@ class TestExport:
 
     def test_reports_a_failed_exporter_without_uploading(self, cfg: Config, locked_bucket, monkeypatch):
         runtime = FakeRuntime(cfg, fail=True)
-        monkeypatch.setattr("paperless_s3_archiver.commands.export.get_runtime", lambda **_kwargs: runtime)
+        monkeypatch.setattr("paperless_s3_archiver.commands.export.runtime_for", lambda _cfg: runtime)
         assert cmd_export(cfg, Namespace()) == 1
         assert locked_bucket.list_objects_v2(Bucket=cfg.bucket).get("Contents", []) == []
 
@@ -204,8 +204,8 @@ class TestMetrics:
     ):
         open_cfg = cfg.model_copy(update={"public_enabled": True, "public_until": "2099-01-01"})
         monkeypatch.setattr(
-            "paperless_s3_archiver.commands.metrics.get_runtime",
-            lambda **_kwargs: FakeRuntime(open_cfg, tunnel_up=True),
+            "paperless_s3_archiver.commands.metrics.runtime_for",
+            lambda _cfg: FakeRuntime(open_cfg, tunnel_up=True),
         )
         self._users(paperless_api, open_cfg, [])
         cmd_metrics(open_cfg, Namespace())
@@ -224,8 +224,8 @@ class TestMetrics:
         # the alert rule keys off.
         stale = cfg.model_copy(update={"public_enabled": True, "public_until": "2020-01-01"})
         monkeypatch.setattr(
-            "paperless_s3_archiver.commands.metrics.get_runtime",
-            lambda **_kwargs: FakeRuntime(stale, tunnel_up=True),
+            "paperless_s3_archiver.commands.metrics.runtime_for",
+            lambda _cfg: FakeRuntime(stale, tunnel_up=True),
         )
         self._users(paperless_api, stale, [])
         cmd_metrics(stale, Namespace())

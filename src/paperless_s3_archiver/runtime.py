@@ -4,18 +4,23 @@ The seam between the archive logic and however paperless happens to be deployed
 Almost everything this package does is arithmetic over a config and calls to two
 network APIs, and none of that cares how paperless is run. Exactly two things do:
 asking the application to produce an export, and asking whether the audit-mode
-tunnel is up. Both are behind :class:`Runtime`.
+tunnel is up. Both are behind :class:`Runtime`, implemented for a docker compose
+project on the same host and for a deployment that runs the exporter itself.
 
 Keeping them behind an interface is what makes a deployment change a new
 implementation rather than a rewrite, and it is what lets the export and metrics
 jobs be tested without a container runtime present.
 """
 
+import datetime as dt
 import logging
 import shutil
 import subprocess
 from pathlib import Path
-from typing import Protocol, runtime_checkable
+from typing import TYPE_CHECKING, Protocol, runtime_checkable
+
+if TYPE_CHECKING:
+    from paperless_s3_archiver.config import Config
 
 LOG = logging.getLogger("paperless-archive")
 
@@ -152,18 +157,93 @@ class DockerRuntime:
         return found
 
 
-def get_runtime(*, name: str, entity: str, compose_dir: Path | None) -> Runtime:
+class StaleExport(Exception):
+    """
+    The export the external runtime was promised is missing or old
+
+    Raised instead of uploading. Yesterday's export uploaded as today's would
+    make a broken exporter look healthy for as long as nobody compared dates.
+    """
+
+
+class ExternalRuntime:
+    """
+    paperless run by something else, which also runs the exporter
+
+    On Kubernetes the jobs run in their own pods, holding credentials the
+    application pod never sees, and reaching into another pod to run a
+    management command would need exec rights on it. Instead the export Job
+    runs `document_exporter` in an init container from the paperless image,
+    writing to the same volume, and this runtime only checks that it did.
+    """
+
+    def __init__(self, *, export_dir: Path, max_age_hours: int) -> None:
+        self.export_dir = export_dir
+        self.max_age = dt.timedelta(hours=max_age_hours)
+
+    def run_document_exporter(self, destination: str) -> None:
+        """
+        Check that the exporter already ran into `destination`
+
+        Parameters
+        ----------
+        destination
+            The destination as the application sees it. Only its last component
+            is used, to find the same directory under `export_dir`.
+
+        Raises
+        ------
+        StaleExport
+            When the manifest is missing, or older than the configured maximum.
+        """
+        manifest = self.export_dir / Path(destination).name / "manifest.json"
+        if not manifest.is_file():
+            raise StaleExport(f"{manifest} does not exist, so the exporter did not run")
+        written = dt.datetime.fromtimestamp(manifest.stat().st_mtime, tz=dt.UTC)
+        age = dt.datetime.now(dt.UTC) - written
+        if age > self.max_age:
+            raise StaleExport(
+                f"{manifest} was written {age} ago, more than {self.max_age}. "
+                "The exporter step did not run before this job"
+            )
+
+    def tunnel_running(self) -> bool:
+        """
+        Whether this entity's audit-mode tunnel is currently up
+
+        Returns
+        -------
+        :
+            Always False. No external deployment has an audit-mode tunnel
+            yet. When one does, this asks it instead.
+        """
+        return False
+
+
+def get_runtime(
+    *,
+    name: str,
+    entity: str,
+    compose_dir: Path | None,
+    export_dir: Path | None = None,
+    export_max_age_hours: int = 6,
+) -> Runtime:
     """
     Build the runtime named in the config
 
     Parameters
     ----------
     name
-        The runtime's name. Only ``docker`` exists today.
+        The runtime's name: ``docker`` or ``external``.
     entity
         The entity slug, which names the containers.
     compose_dir
         The compose project directory, required by the docker runtime.
+    export_dir
+        Where the exporter writes, as this process sees it. Required by the
+        external runtime.
+    export_max_age_hours
+        How old the external runtime's export may be.
 
     Returns
     -------
@@ -173,10 +253,37 @@ def get_runtime(*, name: str, entity: str, compose_dir: Path | None) -> Runtime:
     Raises
     ------
     ValueError
-        For an unknown runtime, or a docker runtime with no compose directory.
+        For an unknown runtime, or one missing what it needs.
     """
     if name == "docker":
         if compose_dir is None:
             raise ValueError("the docker runtime needs `compose_dir` in the config")
         return DockerRuntime(entity=entity, compose_dir=compose_dir)
+    if name == "external":
+        if export_dir is None:
+            raise ValueError("the external runtime needs the export directory")
+        return ExternalRuntime(export_dir=export_dir, max_age_hours=export_max_age_hours)
     raise ValueError(f"unknown runtime '{name}'")
+
+
+def runtime_for(cfg: "Config") -> Runtime:
+    """
+    The runtime one entity's config asks for
+
+    Parameters
+    ----------
+    cfg
+        The entity's config.
+
+    Returns
+    -------
+    :
+        The runtime.
+    """
+    return get_runtime(
+        name=cfg.runtime,
+        entity=cfg.entity,
+        compose_dir=cfg.compose_dir,
+        export_dir=cfg.export_dir,
+        export_max_age_hours=cfg.export_max_age_hours,
+    )
