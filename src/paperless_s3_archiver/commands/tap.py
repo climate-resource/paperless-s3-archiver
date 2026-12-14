@@ -15,7 +15,7 @@ from typing import Any
 import requests
 from botocore.exceptions import ClientError
 
-from paperless_s3_archiver.archiving import PENDING, ChecksumMismatch, TapContext, archive_document
+from paperless_s3_archiver.archiving import HOLDING, PENDING, ChecksumMismatch, TapContext, archive_document
 from paperless_s3_archiver.config import Config
 from paperless_s3_archiver.observability import Metric, journal, write_metrics
 from paperless_s3_archiver.paperless import DocumentNotFound, PaperlessAPI
@@ -88,7 +88,8 @@ def cmd_tap(cfg: Config, args: argparse.Namespace) -> int:
     -------
     :
         1 if any document could not be archived, 0 otherwise. A document still
-        waiting for its class is not a failure; it is reported as a gauge.
+        waiting for its class, or inside its correction window, is not a
+        failure; each is reported as a gauge.
     """
     forget_id = getattr(args, "forget", None)
     if forget_id is not None:
@@ -108,6 +109,7 @@ def cmd_tap(cfg: Config, args: argparse.Namespace) -> int:
     jobs = sorted(p for p in cfg.spool_dir.glob("*.json"))
     failures = 0
     pending: list[float] = []
+    holding: dict[str, float] = {}
     not_found = 0
     for path in jobs:
         try:
@@ -139,6 +141,10 @@ def cmd_tap(cfg: Config, args: argparse.Namespace) -> int:
             )
             failures += 1
             continue
+        if outcome == HOLDING:
+            holding[str(job["document_id"])] = float(job["decided_at"])
+            _rewrite(path, job)
+            continue
         if outcome == PENDING:
             pending.append(float(job.get("queued_at") or job["pending_since"]))
             _rewrite(path, job)
@@ -148,6 +154,9 @@ def cmd_tap(cfg: Config, args: argparse.Namespace) -> int:
 
     if failures == 0:
         state.set("last_success", now)
+    # What reconcile must not count as a gap yet: these are classified and
+    # missing from the bucket on purpose.
+    state.set("holding", holding)
     state.save()
 
     write_metrics(
@@ -201,6 +210,12 @@ def cmd_tap(cfg: Config, args: argparse.Namespace) -> int:
                 help_text="Age of the oldest document still waiting for a class, 0 when none is",
                 metric_type="gauge",
                 value=max(0.0, now - min(pending)) if pending else 0.0,
+            ),
+            Metric(
+                name="paperless_ingest_holding",
+                help_text="Classified documents waiting out the correction window before they are archived",
+                metric_type="gauge",
+                value=float(len(holding)),
             ),
             Metric(
                 name="paperless_ingest_not_found",

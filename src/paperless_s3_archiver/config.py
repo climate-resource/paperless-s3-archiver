@@ -141,6 +141,12 @@ class Config(BaseModel):
     burn_in_retain_days: int
     export_retain_years: int
 
+    correction_days: Annotated[int, Field(ge=0)] = 0
+    """How long a classification must stand unchanged before the tap archives
+    the document. Once archived under COMPLIANCE, a wrong class or date cannot be
+    taken back, so this is the time people have to notice and fix one. 0
+    archives on the first run that sees exactly one class."""
+
     class_tag_prefix: str = "class:"
     grant_tag_prefix: str = "grant:"
     employment_tag_prefix: str = "employment:"

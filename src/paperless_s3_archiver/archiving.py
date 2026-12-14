@@ -2,7 +2,8 @@
 Archiving one consumed document
 
 This is the authoritative path into the archive. A document becomes immutable
-here once it carries exactly one retention class. Until then it waits.
+here once it carries exactly one retention class, and once that classification
+has stood unchanged for the correction window. Until then it waits.
 """
 
 import datetime as dt
@@ -27,6 +28,12 @@ from paperless_s3_archiver.state import State
 #: yet. Not a refusal: the job stays in the spool and is retried every run until
 #: somebody classifies the document or it is deliberately forgotten.
 PENDING = "pending"
+
+#: What :func:`archive_document` reports for a classified document still inside
+#: its correction window. Its job stays in the spool, like a pending one.
+HOLDING = "holding"
+
+_DAY = 86_400.0
 
 
 class ChecksumMismatch(Exception):
@@ -80,6 +87,71 @@ class TapContext:
         )
 
 
+def _holding(  # noqa: PLR0913 -- one per input to the decision
+    cfg: Config,
+    *,
+    job: dict[str, Any],
+    doc: dict[str, Any],
+    class_name: str,
+    tag_names: list[str],
+    created: str,
+) -> bool:
+    """
+    Whether a classified document is still inside its correction window
+
+    The decision is everything that fixes what happens to the document and when
+    its lock ends: the class, the grant and employment tags, and the document
+    date. The window runs from the last time the tap saw that decision change,
+    so somebody who corrects a classification gets the whole window again for
+    the corrected one. The job records the decision and when it was made; the
+    caller writes it back to the spool.
+
+    Parameters
+    ----------
+    cfg
+        The entity's config. ``correction_days`` of 0 turns the window off.
+    job
+        The spool job, gaining ``decision`` and ``decided_at``.
+    doc
+        The document as the API shows it.
+    class_name
+        Its one retention class.
+    tag_names
+        Its tag names.
+    created
+        Its document date as the API gives it.
+
+    Returns
+    -------
+    :
+        True while the document must wait.
+    """
+    if cfg.correction_days == 0:
+        return False
+    prefixes = (cfg.class_tag_prefix, cfg.grant_tag_prefix, cfg.employment_tag_prefix)
+    decision = {
+        "class": class_name,
+        "tags": sorted(name for name in tag_names if name.startswith(prefixes)),
+        "created": created,
+    }
+    now = dt.datetime.now(dt.UTC).timestamp()
+    if job.get("decision") != decision:
+        job["decision"] = decision
+        job["decided_at"] = now
+        journal(
+            cfg,
+            {
+                "event": "holding",
+                "document_id": int(job["document_id"]),
+                "decision": decision,
+                "title": doc.get("title"),
+                "until": now + cfg.correction_days * _DAY,
+            },
+        )
+        return True
+    return now - float(job["decided_at"]) < cfg.correction_days * _DAY
+
+
 def archive_document(cfg: Config, *, state: State, ctx: TapContext, job: dict[str, Any]) -> str:
     """
     Archive one consumed document, or report that it is still waiting
@@ -131,6 +203,9 @@ def archive_document(cfg: Config, *, state: State, ctx: TapContext, job: dict[st
         # it here would leave every document that was uploaded first and filed
         # second out of the archive. Refusing to *archive* it is still the
         # control that keeps Entgeltunterlagen out, since no class accepts them.
+        # Taking the class away restarts the correction window when it comes back.
+        job.pop("decision", None)
+        job.pop("decided_at", None)
         if "pending_since" not in job:
             job["pending_since"] = dt.datetime.now(dt.UTC).timestamp()
             state.bump("rejected_total")
@@ -145,6 +220,9 @@ def archive_document(cfg: Config, *, state: State, ctx: TapContext, job: dict[st
                 },
             )
         return PENDING
+
+    if _holding(cfg, job=job, doc=doc, class_name=class_name, tag_names=tag_names, created=created):
+        return HOLDING
 
     spec = cfg.retention_classes[class_name]
 

@@ -37,6 +37,13 @@ class TestRetentionTableIsPerEntity:
         with pytest.raises(ValidationError, match="retention_classes"):
             Config.model_validate(config_dict(tmp_path, retention_classes={}))
 
+    def test_archives_at_once_unless_told_to_wait(self, tmp_path: Path):
+        assert Config.model_validate(config_dict(tmp_path)).correction_days == 0
+
+    def test_refuses_a_negative_correction_window(self, tmp_path: Path):
+        with pytest.raises(ValidationError, match="correction_days"):
+            Config.model_validate(config_dict(tmp_path, correction_days=-1))
+
     def test_refuses_an_archived_document_year_class_with_no_period(self, tmp_path: Path):
         with pytest.raises(ValidationError, match="positive `years`"):
             Config.model_validate(
