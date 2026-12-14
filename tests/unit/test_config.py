@@ -146,7 +146,6 @@ class TestClassSets:
 class TestDerivedPaths:
     def test_hang_off_the_data_directory(self, cfg: Config):
         assert cfg.spool_dir == cfg.data_dir / "spool"
-        assert cfg.media_dir == cfg.data_dir / "media"
         assert cfg.export_dir == cfg.data_dir / "export"
         assert cfg.journal_dir == cfg.data_dir / "journal"
 

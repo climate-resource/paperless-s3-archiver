@@ -27,9 +27,13 @@ def _page(results: list[dict[str, Any]]) -> dict[str, Any]:
     return {"count": len(results), "next": None, "results": results}
 
 
+def _original(doc_id: int) -> bytes:
+    return f"pretend pdf {doc_id}".encode()
+
+
 @pytest.fixture
 def paperless_api(cfg: Config, monkeypatch: pytest.MonkeyPatch):
-    """A stubbed paperless instance holding four documents."""
+    """A stubbed paperless instance holding four documents, and one it hides."""
     monkeypatch.setenv("PAPERLESS_ARCHIVE_API_TOKEN", "test-token")
     documents = {
         10: {"id": 10, "title": "Invoice 1", "tags": [1], "created": "2026-03-04", "added": "2026-03-05"},
@@ -41,26 +45,49 @@ def paperless_api(cfg: Config, monkeypatch: pytest.MonkeyPatch):
         mocked.add(responses.GET, f"{cfg.api_base}/tags/", json=_page(TAGS))
         for doc_id, doc in documents.items():
             mocked.add(responses.GET, f"{cfg.api_base}/documents/{doc_id}/", json=doc)
+            mocked.add(
+                responses.GET,
+                f"{cfg.api_base}/documents/{doc_id}/metadata/",
+                json={
+                    "original_checksum": hashlib.md5(_original(doc_id), usedforsecurity=False).hexdigest(),
+                    "original_filename": f"upload-{doc_id}.pdf",
+                },
+            )
+            mocked.add(responses.GET, f"{cfg.api_base}/documents/{doc_id}/download/", body=_original(doc_id))
+        mocked.add(responses.GET, f"{cfg.api_base}/documents/99/", status=404, json={"detail": "Not found."})
         yield mocked
 
 
-def _spool(cfg: Config, doc_id: int, filename: str) -> None:
-    """Write a spool job and the media file it points at."""
-    media = cfg.media_dir / "documents" / "originals" / filename
-    media.parent.mkdir(parents=True, exist_ok=True)
-    media.write_bytes(f"pretend pdf {doc_id}".encode())
-
+def _spool(cfg: Config, doc_id: int, filename: str, **extra: Any) -> None:
+    """Write a spool job as the post-consume hook would."""
     cfg.spool_dir.mkdir(parents=True, exist_ok=True)
     (cfg.spool_dir / f"{doc_id}.json").write_text(
         json.dumps(
             {
                 "document_id": doc_id,
-                "document_source_path": f"{cfg.container_media_root}/documents/originals/{filename}",
+                # Where paperless put the file at consumption. The tap must not
+                # rely on it: the filename format moves the file on every edit.
+                "document_source_path": f"/usr/src/paperless/media/documents/originals/{filename}",
                 "document_original_filename": filename,
+                **extra,
             }
         ),
         encoding="utf-8",
     )
+
+
+def _job(cfg: Config, doc_id: int) -> dict[str, Any]:
+    return json.loads((cfg.spool_dir / f"{doc_id}.json").read_text(encoding="utf-8"))
+
+
+def _ingest_metrics(cfg: Config) -> str:
+    return (cfg.metrics_dir / "paperless_crs_ingest.prom").read_text(encoding="utf-8")
+
+
+def _events(cfg: Config) -> list[dict[str, Any]]:
+    return [
+        json.loads(line) for line in (cfg.journal_dir / "tap.jsonl").read_text(encoding="utf-8").splitlines()
+    ]
 
 
 def _keys(client: Any, cfg: Config) -> set[str]:
@@ -118,12 +145,33 @@ class TestTap:
         assert cmd_tap(cfg, Namespace()) == 0
         assert _keys(locked_bucket, cfg) == set()
 
-    def test_an_unclassified_document_is_refused_and_not_written(
-        self, cfg: Config, locked_bucket, paperless_api
-    ):
+    def test_an_unclassified_document_is_not_written(self, cfg: Config, locked_bucket, paperless_api):
         _spool(cfg, 13, "mystery.pdf")
         assert cmd_tap(cfg, Namespace()) == 0
         assert _keys(locked_bucket, cfg) == set()
+
+    def test_reads_the_original_through_the_api_not_the_consume_time_path(
+        self, cfg: Config, locked_bucket, paperless_api
+    ):
+        # Nothing exists at the path the hook recorded, as after a rename.
+        _spool(cfg, 10, "invoice.pdf")
+        assert cmd_tap(cfg, Namespace()) == 0
+        document = next(k for k in _keys(locked_bucket, cfg) if not k.endswith(".json"))
+        body = locked_bucket.get_object(Bucket=cfg.bucket, Key=document)["Body"].read()
+        assert body == _original(10)
+
+    def test_refuses_an_original_that_does_not_match_paperless_checksum(
+        self, cfg: Config, locked_bucket, paperless_api
+    ):
+        paperless_api.replace(
+            responses.GET,
+            f"{cfg.api_base}/documents/10/metadata/",
+            json={"original_checksum": "0" * 32},
+        )
+        _spool(cfg, 10, "invoice.pdf")
+        assert cmd_tap(cfg, Namespace()) == 1
+        assert _keys(locked_bucket, cfg) == set()
+        assert (cfg.spool_dir / "10.json").exists()
 
     def test_a_grant_document_uses_the_grants_period(self, cfg: Config, locked_bucket, paperless_api):
         _spool(cfg, 12, "grant.pdf")
@@ -134,6 +182,15 @@ class TestTap:
         # futura: final payment 2030 + 5, and the 2026 document year is ignored.
         assert head["ObjectLockRetainUntilDate"] == year_end(2035)
 
+    def test_the_sidecar_carries_paperless_own_original_filename(
+        self, cfg: Config, locked_bucket, paperless_api
+    ):
+        _spool(cfg, 10, "invoice.pdf")
+        cmd_tap(cfg, Namespace())
+        sidecar_key = next(k for k in _keys(locked_bucket, cfg) if k.endswith(".json"))
+        sidecar = json.loads(locked_bucket.get_object(Bucket=cfg.bucket, Key=sidecar_key)["Body"].read())
+        assert sidecar["original_filename"] == "upload-10.pdf"
+
     def test_a_processed_job_leaves_the_spool(self, cfg: Config, locked_bucket, paperless_api):
         _spool(cfg, 10, "invoice.pdf")
         cmd_tap(cfg, Namespace())
@@ -143,16 +200,8 @@ class TestTap:
         self, cfg: Config, locked_bucket, paperless_api
     ):
         # Completeness is the point: a document must never be quietly dropped.
-        cfg.spool_dir.mkdir(parents=True, exist_ok=True)
-        (cfg.spool_dir / "10.json").write_text(
-            json.dumps(
-                {
-                    "document_id": 10,
-                    "document_source_path": f"{cfg.container_media_root}/documents/originals/gone.pdf",
-                }
-            ),
-            encoding="utf-8",
-        )
+        paperless_api.replace(responses.GET, f"{cfg.api_base}/documents/10/download/", status=500)
+        _spool(cfg, 10, "invoice.pdf")
         assert cmd_tap(cfg, Namespace()) == 1
         assert (cfg.spool_dir / "10.json").exists()
 
@@ -163,8 +212,7 @@ class TestTap:
         (cfg.spool_dir / "10.json").write_text("not json at all", encoding="utf-8")
         assert cmd_tap(cfg, Namespace()) == 1
 
-        text = (cfg.metrics_dir / "paperless_crs_ingest.prom").read_text(encoding="utf-8")
-        assert 'paperless_ingest_last_run_status{entity="crs"} 0' in text
+        assert 'paperless_ingest_last_run_status{entity="crs"} 0' in _ingest_metrics(cfg)
 
     def test_counts_each_outcome(self, cfg: Config, locked_bucket, paperless_api):
         _spool(cfg, 10, "invoice.pdf")
@@ -172,7 +220,7 @@ class TestTap:
         _spool(cfg, 13, "mystery.pdf")
         assert cmd_tap(cfg, Namespace()) == 0
 
-        text = (cfg.metrics_dir / "paperless_crs_ingest.prom").read_text(encoding="utf-8")
+        text = _ingest_metrics(cfg)
         assert 'paperless_ingest_archived_total{entity="crs"} 1.0' in text
         assert 'paperless_ingest_rejected_total{entity="crs"} 1.0' in text
         assert 'paperless_ingest_indexed_not_archived_total{entity="crs"} 1.0' in text
@@ -183,11 +231,114 @@ class TestTap:
         _spool(cfg, 13, "mystery.pdf")
         cmd_tap(cfg, Namespace())
 
-        events = [
-            json.loads(line)["event"]
-            for line in (cfg.journal_dir / "tap.jsonl").read_text(encoding="utf-8").splitlines()
-        ]
-        assert set(events) == {"archived", "indexed_not_archived", "reject"}
+        assert {e["event"] for e in _events(cfg)} == {"archived", "indexed_not_archived", "pending"}
+
+
+class TestPending:
+    """A fresh upload is classified after it is consumed, so it has to wait."""
+
+    def test_an_unclassified_document_stays_in_the_spool(self, cfg: Config, locked_bucket, paperless_api):
+        _spool(cfg, 13, "mystery.pdf")
+        cmd_tap(cfg, Namespace())
+        assert (cfg.spool_dir / "13.json").exists()
+        assert "pending_since" in _job(cfg, 13)
+
+    def test_is_archived_once_somebody_classifies_it(self, cfg: Config, locked_bucket, paperless_api):
+        _spool(cfg, 13, "mystery.pdf")
+        cmd_tap(cfg, Namespace())
+        assert _keys(locked_bucket, cfg) == set()
+
+        paperless_api.replace(
+            responses.GET,
+            f"{cfg.api_base}/documents/13/",
+            json={"id": 13, "title": "Mystery, filed", "tags": [5], "created": "2026-03-04"},
+        )
+        assert cmd_tap(cfg, Namespace()) == 0
+        document = next(k for k in _keys(locked_bucket, cfg) if not k.endswith(".json"))
+        head = locked_bucket.head_object(Bucket=cfg.bucket, Key=document)
+        assert head["ObjectLockRetainUntilDate"] == year_end(2037)  # books: 2026 + 11
+        assert not (cfg.spool_dir / "13.json").exists()
+
+    def test_two_classes_wait_as_well(self, cfg: Config, locked_bucket, paperless_api):
+        paperless_api.replace(
+            responses.GET,
+            f"{cfg.api_base}/documents/13/",
+            json={"id": 13, "title": "Both", "tags": [1, 5], "created": "2026-03-04"},
+        )
+        _spool(cfg, 13, "both.pdf")
+        assert cmd_tap(cfg, Namespace()) == 0
+        assert _keys(locked_bucket, cfg) == set()
+        assert (cfg.spool_dir / "13.json").exists()
+
+    def test_counts_and_journals_a_waiting_document_once(self, cfg: Config, locked_bucket, paperless_api):
+        # The tap runs every few minutes; a counter bumped on every run would
+        # make an increase alert meaningless.
+        _spool(cfg, 13, "mystery.pdf")
+        for _ in range(3):
+            cmd_tap(cfg, Namespace())
+        assert 'paperless_ingest_rejected_total{entity="crs"} 1.0' in _ingest_metrics(cfg)
+        assert [e["event"] for e in _events(cfg)] == ["pending"]
+
+    def test_reports_how_many_wait_and_for_how_long(self, cfg: Config, locked_bucket, paperless_api):
+        _spool(cfg, 13, "mystery.pdf", queued_at=1_000_000.0)
+        cmd_tap(cfg, Namespace())
+        text = _ingest_metrics(cfg)
+        assert 'paperless_ingest_pending_unclassified{entity="crs"} 1.0' in text
+        age = next(
+            float(line.split()[-1])
+            for line in text.splitlines()
+            if line.startswith("paperless_ingest_oldest_pending_age_seconds")
+        )
+        assert age > 1_000_000
+
+    def test_reports_zero_when_nothing_waits(self, cfg: Config, locked_bucket, paperless_api):
+        _spool(cfg, 10, "invoice.pdf")
+        cmd_tap(cfg, Namespace())
+        text = _ingest_metrics(cfg)
+        assert 'paperless_ingest_pending_unclassified{entity="crs"} 0.0' in text
+        assert 'paperless_ingest_oldest_pending_age_seconds{entity="crs"} 0.0' in text
+
+
+class TestNotFound:
+    def test_keeps_a_job_the_api_does_not_show(self, cfg: Config, locked_bucket, paperless_api):
+        # Withdrawn, or never granted to the jobs' account: the API cannot tell
+        # these apart, so neither may the tap.
+        _spool(cfg, 99, "vanished.pdf")
+        assert cmd_tap(cfg, Namespace()) == 0
+        assert (cfg.spool_dir / "99.json").exists()
+        assert 'paperless_ingest_not_found{entity="crs"} 1.0' in _ingest_metrics(cfg)
+
+    def test_journals_it_once(self, cfg: Config, locked_bucket, paperless_api):
+        _spool(cfg, 99, "vanished.pdf")
+        cmd_tap(cfg, Namespace())
+        cmd_tap(cfg, Namespace())
+        assert [e["event"] for e in _events(cfg)] == ["not_found"]
+
+
+class TestForget:
+    def test_drops_the_job_on_the_record(self, cfg: Config):
+        _spool(cfg, 99, "vanished.pdf")
+        assert cmd_tap(cfg, Namespace(forget=99, reason="withdrawn by uploader, ticket 12")) == 0
+        assert not (cfg.spool_dir / "99.json").exists()
+        (event,) = _events(cfg)
+        assert event["event"] == "forgotten"
+        assert event["reason"] == "withdrawn by uploader, ticket 12"
+        assert event["job"]["document_id"] == 99
+
+    def test_needs_a_reason(self, cfg: Config):
+        _spool(cfg, 99, "vanished.pdf")
+        assert cmd_tap(cfg, Namespace(forget=99, reason=" ")) == 2
+        assert (cfg.spool_dir / "99.json").exists()
+
+    def test_reports_a_document_with_no_job(self, cfg: Config):
+        cfg.spool_dir.mkdir(parents=True, exist_ok=True)
+        assert cmd_tap(cfg, Namespace(forget=42, reason="typo")) == 1
+
+    def test_leaves_other_documents_alone(self, cfg: Config):
+        _spool(cfg, 99, "vanished.pdf")
+        _spool(cfg, 13, "mystery.pdf")
+        cmd_tap(cfg, Namespace(forget=99, reason="withdrawn"))
+        assert (cfg.spool_dir / "13.json").exists()
 
 
 class TestTapDuringBurnIn:

@@ -254,15 +254,12 @@ class TestEmploymentEndClock:
         with pytest.raises(Undecidable, match="employment:"):
             retention_for(cfg, class_name="hr-contract", doc_year=2027, tag_names=[])
 
-    def test_an_unregistered_person_is_held_rather_than_refused(self, cfg: Config):
-        # Unknown and "still employed" are the same state as far as the clock is
-        # concerned: it has not started. Holding is right; refusing would leave
-        # personnel material unarchived on a technicality.
-        retain_until, legal_hold, _ = retention_for(
-            cfg, class_name="hr-contract", doc_year=2027, tag_names=["employment:nobody"]
-        )
-        assert legal_hold is True
-        assert retain_until == year_end(2038)
+    def test_an_unregistered_person_is_refused(self, cfg: Config):
+        # As an unregistered grant is. Treating an unknown slug as "still
+        # employed" turned a typo into a legal hold nobody intended; refusing
+        # costs a registry entry and the document waits in the spool meanwhile.
+        with pytest.raises(Undecidable, match="employment 'nobody' is not in the entity config"):
+            retention_for(cfg, class_name="hr-contract", doc_year=2027, tag_names=["employment:nobody"])
 
 
 class TestUnknownClock:

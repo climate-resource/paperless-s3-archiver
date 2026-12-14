@@ -33,6 +33,21 @@ class TestParser:
         args = build_parser().parse_args(["extend-retention", "--class", "receipts"])
         assert args.retention_class == "receipts"
 
+    def test_the_tap_runs_unless_told_to_forget(self):
+        args = build_parser().parse_args(["tap"])
+        assert args.forget is None
+
+    def test_forget_takes_a_document_id_and_a_reason(self):
+        args = build_parser().parse_args(["tap", "--forget", "42", "--reason", "withdrawn"])
+        assert (args.forget, args.reason) == (42, "withdrawn")
+
+    def test_serve_metrics_listens_on_a_port(self):
+        args = build_parser().parse_args(["serve-metrics", "--port", "9200"])
+        assert args.port == 9200
+
+    def test_the_external_runtime_is_selectable(self):
+        assert build_parser().parse_args(["--runtime", "external", "tap"]).runtime == "external"
+
     def test_peers_are_repeatable(self):
         args = build_parser().parse_args(["validate", "--peer", "a.json", "--peer", "b.json"])
         assert args.peer == ["a.json", "b.json"]

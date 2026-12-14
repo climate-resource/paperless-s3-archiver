@@ -67,7 +67,6 @@ def config_dict(tmp_path: Path, **overrides: Any) -> dict[str, Any]:
         "metrics_dir": str(tmp_path / "metrics"),
         "state_root": str(tmp_path / "state"),
         "compose_dir": str(tmp_path / "compose"),
-        "container_media_root": "/usr/src/paperless/media",
         "container_export_root": "/usr/src/paperless/export",
         "api_base": "http://paperless.invalid/api",
         "bucket": "example-archive-crs",

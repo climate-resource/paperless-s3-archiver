@@ -2,12 +2,13 @@
 The paperless-ngx REST API
 
 Paperless is the index and the UI, not the archive of record. This client only
-reads: what the documents and tags currently are, and when the break-glass
-account last logged in. Who may see a document is decided inside paperless,
+reads: what the documents and tags currently are, the original bytes of a
+document, and when the break-glass account last logged in. Who may see a document is decided inside paperless,
 never by these jobs.
 """
 
 import os
+from http import HTTPStatus
 from typing import Any
 
 import requests
@@ -23,6 +24,16 @@ PAGE_SIZE = 250
 
 class MissingToken(Exception):
     """No paperless API token in the environment."""
+
+
+class DocumentNotFound(Exception):
+    """
+    The API answered 404 for a document
+
+    Deliberately not interpreted. A document deleted inside its withdrawal
+    window and a document this account was never granted look identical from
+    here, and only the first may be forgotten.
+    """
 
 
 class PaperlessAPI:
@@ -56,6 +67,61 @@ class PaperlessAPI:
         resp.raise_for_status()
         body: dict[str, Any] = resp.json()
         return body
+
+    def document(self, doc_id: int) -> dict[str, Any]:
+        """
+        One document as it is now
+
+        Parameters
+        ----------
+        doc_id
+            The paperless document id.
+
+        Returns
+        -------
+        :
+            The document resource.
+
+        Raises
+        ------
+        DocumentNotFound
+            On a 404, so the caller can keep the job rather than treat a missing
+            permission as a deletion.
+        """
+        try:
+            return self.get(f"/documents/{doc_id}/")
+        except requests.HTTPError as exc:
+            if exc.response is not None and exc.response.status_code == HTTPStatus.NOT_FOUND:
+                raise DocumentNotFound(f"document {doc_id} is not visible to this account") from exc
+            raise
+
+    def original(self, doc_id: int) -> bytes:
+        """
+        The original file as paperless received it
+
+        Read through the API rather than off the media volume, because
+        `PAPERLESS_FILENAME_FORMAT` moves the file whenever its title or
+        correspondent changes, and a document waiting to be classified is
+        exactly one whose title and correspondent are about to change.
+
+        Parameters
+        ----------
+        doc_id
+            The paperless document id.
+
+        Returns
+        -------
+        :
+            The bytes of the original, not the archive rendition.
+        """
+        resp = self.session.get(
+            f"{self.base}/documents/{doc_id}/download/",
+            params={"original": "true"},
+            headers={"Accept": "*/*"},
+            timeout=TIMEOUT_SECONDS,
+        )
+        resp.raise_for_status()
+        return resp.content
 
     def all_pages(self, path: str, **params: Any) -> list[dict[str, Any]]:
         """

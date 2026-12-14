@@ -22,7 +22,7 @@ from paperless_s3_archiver.config import Config
 from paperless_s3_archiver.exporting import ExportFilterLeak, filter_export
 from paperless_s3_archiver.observability import Metric, journal, write_metrics
 from paperless_s3_archiver.retention import year_end
-from paperless_s3_archiver.runtime import get_runtime
+from paperless_s3_archiver.runtime import StaleExport, runtime_for
 from paperless_s3_archiver.s3 import list_bucket, s3_client, sync_tree
 from paperless_s3_archiver.state import State
 
@@ -63,7 +63,7 @@ def cmd_export(cfg: Config, args: argparse.Namespace) -> int:
         # The full export, personnel material included, goes only to the ordinary
         # backup chain: it lives in the data tree, ages out with the ordinary
         # backup retention, and stays deletable.
-        runtime = get_runtime(name=cfg.runtime, entity=cfg.entity, compose_dir=cfg.compose_dir)
+        runtime = runtime_for(cfg)
         runtime.run_document_exporter(f"{cfg.container_export_root}/full")
 
         # The copy that goes to the bucket is filtered first, and only then
@@ -85,6 +85,7 @@ def cmd_export(cfg: Config, args: argparse.Namespace) -> int:
         journal(cfg, {"event": "export", "kept": kept, "removed": removed, "objects": uploaded})
     except (
         subprocess.SubprocessError,
+        StaleExport,
         ClientError,
         ExportFilterLeak,
         OSError,

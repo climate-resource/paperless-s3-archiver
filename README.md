@@ -95,7 +95,6 @@ fork. Point at it with `--config` or `PAPERLESS_ARCHIVE_CONFIG`.
   "hostname": "archive.example.com",
   "data_dir": "/data/paperless/example",
   "metrics_dir": "/var/lib/node_exporter/textfile",
-  "container_media_root": "/usr/src/paperless/media",
   "container_export_root": "/usr/src/paperless/export",
   "api_base": "http://127.0.0.1:8101/api",
   "bucket": "example-archive",
@@ -188,6 +187,8 @@ paperless-archive export        # export, filter and upload the nightly snapshot
 paperless-archive inventory     # write a dated inventory of the bucket into the bucket
 paperless-archive reconcile     # compare paperless against the bucket, both directions
 paperless-archive metrics       # exposure, break-glass logins, liveness
+paperless-archive serve-metrics # serve the metrics files on an HTTP scrape endpoint
+paperless-archive tap --forget ID --reason TEXT  # drop a withdrawn document's job, on the record
 paperless-archive fetch-export DIR    # download the latest export, for a restore drill
 paperless-archive auditor-export DIR  # build a Z3 handover for one engagement
 paperless-archive extend-retention    # move retain-until out where the config says longer
@@ -196,7 +197,39 @@ paperless-archive extend-retention    # move retain-until out where the config s
 Every job writes Prometheus metrics to `metrics_dir` in node_exporter textfile
 format, including on its failure path — a job that fails silently and a job that
 never ran look identical to an alert rule otherwise. Every metric carries an
-`entity` label, so a healthy instance cannot mask a broken one.
+`entity` label, so a healthy instance cannot mask a broken one. Where no
+node_exporter reads that directory, `serve-metrics` serves the same files over
+HTTP.
+
+### Documents wait for their class
+
+The post-consume hook fires when paperless has consumed a document, which is
+usually before anyone has classified it. A document with no `class:` tag, or two,
+therefore stays in the spool and is looked at again on every run, until somebody
+files it. `paperless_ingest_pending_unclassified` and
+`paperless_ingest_oldest_pending_age_seconds` say how many wait and for how long;
+alert on the age, not on the count.
+
+The tap reads the original through the API rather than from the path the hook
+recorded, because paperless's filename format moves the file whenever its title
+or correspondent changes, and checks it against the MD5 paperless recorded at
+consumption before anything is locked.
+
+A job whose document the API does not show stays too. A document withdrawn
+before it was classified and a document this account was never granted look the
+same from the API, and only the first may be dropped. Drop it with
+`tap --forget <id> --reason "..."`, which journals the decision.
+
+## Running it
+
+| `--runtime` | Where | `document_exporter` is run by |
+| --- | --- | --- |
+| `docker` | on the host of a docker compose project, with `compose_dir` | `docker compose exec` into the webserver container |
+| `external` | anywhere else, for example a Kubernetes Job | something else, before the export job runs; `export` only checks that `export_dir/full/manifest.json` is younger than `export_max_age_hours` |
+
+On Kubernetes, the export Job runs `document_exporter` in an init container from
+the paperless image, writing to the export volume, and `paperless-archive export`
+in the main container. Neither container holds the other's credentials.
 
 ### Burn-in, then COMPLIANCE
 
