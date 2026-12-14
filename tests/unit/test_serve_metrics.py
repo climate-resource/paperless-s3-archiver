@@ -30,7 +30,8 @@ class TestRender:
     def test_says_when_each_job_last_wrote(self, cfg: Config):
         _write(cfg, "ingest", "paperless_ingest_last_run_status", 1)
         text = render(cfg, cfg.metrics_dir)
-        assert 'paperless_archive_metrics_written_timestamp_seconds{entity="crs",job="ingest"}' in text
+        series = 'paperless_archive_metrics_written_timestamp_seconds{entity="crs",archive_job="ingest"}'
+        assert series in text
 
     def test_ignores_another_entitys_files(self, cfg: Config):
         cfg.metrics_dir.mkdir(parents=True)

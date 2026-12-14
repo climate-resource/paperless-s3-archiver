@@ -49,8 +49,10 @@ def render(cfg: Config, metrics_dir: Path) -> str:
             LOG.debug("skipping %s: %s", path, exc)
             continue
         parts.append(text if text.endswith("\n") else text + "\n")
+        # `archive_job`, not `job`: a scraper sets `job` itself, and a scraped
+        # one would be renamed to `exported_job` on the way in.
         job = path.stem.removeprefix(f"paperless_{cfg.entity}_")
-        labels = f'entity="{cfg.entity}",job="{job}"'
+        labels = f'entity="{cfg.entity}",archive_job="{job}"'
         stamps.append(f"paperless_archive_metrics_written_timestamp_seconds{{{labels}}} {mtime}")
     if stamps:
         parts.append(
