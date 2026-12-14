@@ -103,7 +103,8 @@ fork. Point at it with `--config` or `PAPERLESS_ARCHIVE_CONFIG`.
   "object_lock_mode": "GOVERNANCE",
   "burn_in_retain_days": 7,
   "correction_days": 7,
-  "export_retain_years": 11,
+  "evidence_retain_years": 11,
+  "export_retain_days": 90,
   "retention_classes": {
     "receipts": {
       "archive": true,
@@ -201,6 +202,22 @@ never ran look identical to an alert rule otherwise. Every metric carries an
 `entity` label, so a healthy instance cannot mask a broken one. Where no
 node_exporter reads that directory, `serve-metrics` serves the same files over
 HTTP.
+
+### How long each artefact is locked
+
+| Under | Locked for | Set by |
+| --- | --- | --- |
+| `documents/` | its class's period, from the document's own date | the class table |
+| `exports/<date>/` | `export_retain_days` from upload | `export_retain_days` |
+| `inventory/` and retention-extension records | `evidence_retain_years` | `evidence_retain_years` |
+
+A nightly export is the way back to a working paperless, not the record: every
+original is already locked on its own under `documents/`. Only recent exports
+matter for a restore, and a copy kept every night for years would make the bucket
+grow with the square of time. Object Lock stops deletion but does not delete, so
+give the bucket a lifecycle rule that expires current and noncurrent versions
+under `exports/` once `export_retain_days` have passed; the provider retries an
+expiry until the lock allows it.
 
 ### Documents wait for their class
 

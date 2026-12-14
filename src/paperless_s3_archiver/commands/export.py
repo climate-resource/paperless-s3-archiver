@@ -21,7 +21,6 @@ from botocore.exceptions import ClientError
 from paperless_s3_archiver.config import Config
 from paperless_s3_archiver.exporting import ExportFilterLeak, filter_export
 from paperless_s3_archiver.observability import Metric, journal, write_metrics
-from paperless_s3_archiver.retention import year_end
 from paperless_s3_archiver.runtime import StaleExport, runtime_for
 from paperless_s3_archiver.s3 import list_bucket, s3_client, sync_tree
 from paperless_s3_archiver.state import State
@@ -78,7 +77,7 @@ def cmd_export(cfg: Config, args: argparse.Namespace) -> int:
                 client=s3_client(cfg, role="writer"),
                 root=worm,
                 prefix=f"exports/{stamp}/",
-                retain_until=year_end(dt.date.today().year + cfg.export_retain_years),
+                retain_until=dt.datetime.now(dt.UTC) + dt.timedelta(days=cfg.export_retain_days),
             )
 
         state.set("export_last_success", dt.datetime.now(dt.UTC).timestamp())
