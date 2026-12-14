@@ -60,3 +60,19 @@ jobs:
       release-changelog-path: CHANGELOG.md
     secrets:
       token: ${{ secrets.PERSONAL_ACCESS_TOKEN }}
+
+  # The tag above was pushed with GITHUB_TOKEN, which starts no workflow, so
+  # start the release explicitly.
+  release:
+    needs: bump
+    if: needs.bump.outputs.tag != ''
+    runs-on: ubuntu-latest
+    permissions:
+      actions: write
+    steps:
+      - name: Dispatch the release workflow for the new tag
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ needs.bump.outputs.tag }}
+        run: gh workflow run release.yaml --ref "${GITHUB_REF_NAME}" -f tag="${TAG}"
