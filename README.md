@@ -222,14 +222,25 @@ same from the API, and only the first may be dropped. Drop it with
 
 ## Running it
 
-| `--runtime` | Where | `document_exporter` is run by |
-| --- | --- | --- |
-| `docker` | on the host of a docker compose project, with `compose_dir` | `docker compose exec` into the webserver container |
-| `external` | anywhere else, for example a Kubernetes Job | something else, before the export job runs; `export` only checks that `export_dir/full/manifest.json` is younger than `export_max_age_hours` |
+| `--runtime` | Where | `document_exporter` is run by | The break-glass login is read by |
+| --- | --- | --- | --- |
+| `docker` | on the host of a docker compose project, with `compose_dir` | `docker compose exec` into the webserver container | `manage.py shell` in the webserver container |
+| `external` | anywhere else, for example a Kubernetes Job | something else, before the export job runs; `export` only checks that `export_dir/full/manifest.json` is younger than `export_max_age_hours` | something else, before the metrics job runs; `metrics` reads `handoff/breakglass_last_login.json` under `data_dir` if it is under 15 minutes old |
 
 On Kubernetes, the export Job runs `document_exporter` in an init container from
 the paperless image, writing to the export volume, and `paperless-archive export`
 in the main container. Neither container holds the other's credentials.
+
+The metrics Job works the same way, because paperless's API does not serialise
+`last_login`. An init container from the paperless image runs `manage.py shell`
+and writes `{"username": ..., "last_login": <unix time or null>, "written_at": ...}`
+to `handoff/breakglass_last_login.json`; `runtime.BREAKGLASS_QUERY` is the query.
+When the login cannot be established, `metrics` leaves
+`paperless_breakglass_last_login_timestamp_seconds` out and exits 1. It never reports 0,
+which would read as "never logged in".
+
+Jobs that overlap share `state.json` safely: each save merges its own changes
+into the file under a lock instead of writing back the copy it loaded.
 
 ### Burn-in, then COMPLIANCE
 

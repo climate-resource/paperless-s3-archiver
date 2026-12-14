@@ -196,6 +196,11 @@ class Config(BaseModel):
         return self.data_dir / "export"
 
     @property
+    def handoff_dir(self) -> Path:
+        """Where something outside these jobs leaves facts only paperless's own database holds."""
+        return self.data_dir / "handoff"
+
+    @property
     def journal_dir(self) -> Path:
         """The local record of what the tap decided, including what it refused."""
         return self.data_dir / "journal"

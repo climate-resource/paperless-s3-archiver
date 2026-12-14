@@ -18,12 +18,16 @@ from paperless_s3_archiver.commands.export import (
 )
 from paperless_s3_archiver.commands.metrics import cmd_metrics
 from paperless_s3_archiver.config import Config
+from paperless_s3_archiver.runtime import StaleHandoff
 
 
 class FakeRuntime:
     """A deployment that produces an export without a container in sight."""
 
-    def __init__(self, cfg: Config, *, tunnel_up: bool = False, fail: bool = False) -> None:
+    def __init__(
+        self, cfg: Config, *, tunnel_up: bool = False, fail: bool = False, breakglass: float | None = 0.0
+    ) -> None:
+        self.breakglass = breakglass
         self.cfg = cfg
         self.tunnel_up = tunnel_up
         self.fail = fail
@@ -37,6 +41,11 @@ class FakeRuntime:
 
     def tunnel_running(self) -> bool:
         return self.tunnel_up
+
+    def breakglass_last_login(self, username: str) -> float:
+        if self.breakglass is None:
+            raise StaleHandoff("nothing asked the database")
+        return self.breakglass
 
 
 def _write_export(root: Path) -> None:
@@ -155,18 +164,21 @@ class TestMetrics:
     @pytest.fixture
     def paperless_api(self, cfg: Config, monkeypatch: pytest.MonkeyPatch):
         monkeypatch.setenv("PAPERLESS_ARCHIVE_API_TOKEN", "test-token")
+        monkeypatch.setattr(
+            "paperless_s3_archiver.commands.metrics.runtime_for", lambda _cfg: FakeRuntime(cfg)
+        )
         with responses.RequestsMock(assert_all_requests_are_fired=False) as mocked:
             yield mocked
 
-    def _users(self, mocked, cfg: Config, users: list[dict[str, Any]]) -> None:
+    def _answers(self, mocked, cfg: Config) -> None:
         mocked.add(
             responses.GET,
-            f"{cfg.api_base}/users/",
-            json={"count": len(users), "next": None, "results": users},
+            f"{cfg.api_base}/documents/",
+            json={"count": 0, "next": None, "results": []},
         )
 
     def test_reports_the_instance_as_up(self, cfg: Config, paperless_api):
-        self._users(paperless_api, cfg, [])
+        self._answers(paperless_api, cfg)
         assert cmd_metrics(cfg, Namespace()) == 0
         text = (cfg.metrics_dir / "paperless_crs_status.prom").read_text(encoding="utf-8")
         assert 'paperless_instance_up{entity="crs"} 1.0' in text
@@ -174,27 +186,44 @@ class TestMetrics:
     def test_reports_the_instance_as_down_without_failing_the_job(self, cfg: Config, paperless_api):
         # This job's own failure and the instance being down are different
         # alerts, so an unreachable paperless is reported, not raised.
-        paperless_api.add(responses.GET, f"{cfg.api_base}/users/", status=500)
+        paperless_api.add(responses.GET, f"{cfg.api_base}/documents/", status=500)
         assert cmd_metrics(cfg, Namespace()) == 0
         text = (cfg.metrics_dir / "paperless_crs_status.prom").read_text(encoding="utf-8")
         assert 'paperless_instance_up{entity="crs"} 0.0' in text
 
-    def test_reports_a_break_glass_login(self, cfg: Config, paperless_api):
+    def test_reports_a_break_glass_login(self, cfg: Config, paperless_api, monkeypatch):
         # Any increase in this is worth noticing.
-        self._users(
-            paperless_api,
-            cfg,
-            [{"id": 1, "username": "breakglass", "last_login": "2026-07-30T09:00:00Z"}],
+        monkeypatch.setattr(
+            "paperless_s3_archiver.commands.metrics.runtime_for",
+            lambda _cfg: FakeRuntime(cfg, breakglass=1.8e9),
         )
-        cmd_metrics(cfg, Namespace())
+        self._answers(paperless_api, cfg)
+        assert cmd_metrics(cfg, Namespace()) == 0
         text = (cfg.metrics_dir / "paperless_crs_status.prom").read_text(encoding="utf-8")
-        line = next(
-            entry for entry in text.splitlines() if entry.startswith("paperless_breakglass_last_login")
+        assert 'paperless_breakglass_last_login_timestamp_seconds{entity="crs"} 1800000000.0' in text
+
+    def test_does_not_ask_the_api_for_the_login(self, cfg: Config, paperless_api):
+        # paperless does not serialise last_login, so the user list would
+        # always say "never logged in".
+        self._answers(paperless_api, cfg)
+        cmd_metrics(cfg, Namespace())
+        assert not [call for call in paperless_api.calls if "/users/" in call.request.url]
+
+    def test_leaves_out_a_login_it_could_not_establish(self, cfg: Config, paperless_api, monkeypatch):
+        # Reporting 0 would look like "never logged in". Absent is what the
+        # alert on its absence catches, and the job fails visibly.
+        monkeypatch.setattr(
+            "paperless_s3_archiver.commands.metrics.runtime_for",
+            lambda _cfg: FakeRuntime(cfg, breakglass=None),
         )
-        assert float(line.rsplit(" ", 1)[1]) > 0
+        self._answers(paperless_api, cfg)
+        assert cmd_metrics(cfg, Namespace()) == 1
+        text = (cfg.metrics_dir / "paperless_crs_status.prom").read_text(encoding="utf-8")
+        assert "paperless_breakglass_last_login" not in text
+        assert 'paperless_instance_up{entity="crs"} 1.0' in text
 
     def test_reports_no_exposure_when_audit_mode_is_off(self, cfg: Config, paperless_api):
-        self._users(paperless_api, cfg, [])
+        self._answers(paperless_api, cfg)
         cmd_metrics(cfg, Namespace())
         text = (cfg.metrics_dir / "paperless_crs_status.prom").read_text(encoding="utf-8")
         assert 'paperless_public_exposure_active{entity="crs"} 0.0' in text
@@ -207,7 +236,7 @@ class TestMetrics:
             "paperless_s3_archiver.commands.metrics.runtime_for",
             lambda _cfg: FakeRuntime(open_cfg, tunnel_up=True),
         )
-        self._users(paperless_api, open_cfg, [])
+        self._answers(paperless_api, open_cfg)
         cmd_metrics(open_cfg, Namespace())
 
         text = (open_cfg.metrics_dir / "paperless_crs_status.prom").read_text(encoding="utf-8")
@@ -227,7 +256,7 @@ class TestMetrics:
             "paperless_s3_archiver.commands.metrics.runtime_for",
             lambda _cfg: FakeRuntime(stale, tunnel_up=True),
         )
-        self._users(paperless_api, stale, [])
+        self._answers(paperless_api, stale)
         cmd_metrics(stale, Namespace())
 
         text = (stale.metrics_dir / "paperless_crs_status.prom").read_text(encoding="utf-8")
